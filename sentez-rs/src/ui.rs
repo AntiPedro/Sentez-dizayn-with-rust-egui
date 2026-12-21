@@ -264,7 +264,3 @@ pub fn hline(ui: &mut Ui, color: Color32) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, color);
 }
-
-pub fn full_width_rect(ui: &Ui, h: f32) -> Rect {
-    Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), h))
-}

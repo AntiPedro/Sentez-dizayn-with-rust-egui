@@ -46,24 +46,55 @@ Bunlar tarayıcı teknolojisine bağlı olduğu için (HTML/WebView yasağı ger
 
 ## Veri nerede?
 
-Sohbetler, ayarlar ve tercihler kullanıcı veri klasöründeki `Sentez/` altında JSON olarak saklanır
+Veriler kullanıcı veri klasöründeki `Sentez/` altında saklanır
 (`~/.local/share/Sentez`, `%APPDATA%\Sentez`, `~/Library/Application Support/Sentez`). Ayarlar → Veriler'de tam yol görünür.
 
+```
+Sentez/
+  settings.json, meta.json   ayarlar ve arayüz tercihleri
+  chats/<id>.json            her sohbet ayrı dosya (yalnızca değişen yazılır)
+  blobs/                     eklenen / üretilen görseller (içeriğe göre adlandırılır)
+  thumbs/                    ekranda göstermek için küçültülmüş görseller (silinse yeniden üretilir)
+```
+
+Eski sürümdeki tek dosyalı `chats.json` ilk açılışta otomatik taşınır ve `chats.json.bak` olarak bırakılır
+(her şeyin yolunda olduğunu gördükten sonra silebilirsin). Hiçbir sohbetin kullanmadığı görseller açılışta temizlenir.
+
 API anahtarları yalnızca bu dosyalarda tutulur; ortam değişkeni olarak `NIM_API_KEY` / `SENTEZ_API_KEY` de okunur.
+
+## Performans notları
+
+- **Boştayken çizim yok.** Pencere başlığı yalnızca değişince gönderilir (`ViewportCommand::Title` her çağrıda yeniden çizim ister). Animasyon, akış ya da kayıt zamanlayıcısı yoksa uygulama bir sonraki olaya kadar uyur.
+- **Mesaj ayrıştırma önbelleği** (`markdown::MdCache`): Markdown ve kod bloğu çıkarımı mesaj başına bir kez yapılır; her karenin sonunda ekranda olmayanlar bellekten atılır.
+- **Ekran dışı mesajlar çizilmez.** Bir mesaj bir kez ölçülür; sonra görünür alanın dışındayken aynı yükseklikte boşlukla yer tutulur (kaydırma çubuğu değişmez).
+- **Kayıt arka planda.** Sohbet başına ayrı dosya, yalnızca değişenler, en fazla 1,5 sn'de bir; disk yazımı ayrı iş parçacığında (`model::Saver`). Ayarlar/tercihler JSON'a çevrilmeden doğrudan `PartialEq` ile karşılaştırılır.
+- **Görseller RAM'de değil diskte.** Ekler ve üretilen görseller `blob:` referansı olarak tutulur; ekranda küçültülmüş sürümü gösterilir, sohbet değişince egui'deki kopyaları bırakılır. API'ye gönderirken istek iş parçacığında diskten okunur.
+- Release profili: `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip`.
+
+## Test
+
+```bash
+cargo test
+```
+
+Birim testleri (blob deposu, göç, kayıt, Markdown önbelleği) ve başsız duman testleri (tam arayüz, boştayken çizim isteği olmaması, ekran dışı atlama) içerir.
 
 ## Yapı
 
 ```
 src/
   main.rs          pencere + kare döngüsü
-  app.rs           durum, sohbet mantığı, dallar, kalıcılık
+  app.rs           durum, sohbet mantığı, dallar, kayıt zamanlaması
+  model.rs         veri tipleri, sohbet dosyaları, blob deposu, arka plan yazıcısı
   api.rs           SSE akışı, web araması, görsel, model listesi (ayrı iş parçacıkları)
   mock.rs          demo modu yanıtları
-  markdown.rs      pulldown-cmark → egui
+  markdown.rs      pulldown-cmark → egui, ayrıştırma önbelleği
   highlight.rs     sözdizimi renklendirici
   codeblocks.rs    kod bloklarını / dosya adlarını ayıklama
   theme.rs, ui.rs  renkler, yazı tipleri, elle çizilen bileşenler
-  view_*.rs        kenar çubuğu, sohbet, kod paneli, ayarlar, arama
+  view_chat/       mod.rs (üst çubuk, karşılama) · messages.rs (mesaj listesi) · composer.rs (yazma alanı, seçiciler)
+  view_*.rs        kenar çubuğu, kod paneli, ayarlar, arama
+  smoke.rs         başsız arayüz testleri
 assets/            Inter yazı tipi + Lucide SVG ikonları
 ```
 

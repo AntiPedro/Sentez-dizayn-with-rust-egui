@@ -1,6 +1,6 @@
 //! OpenAI uyumlu sohbet API'si (SSE akışı), web araması, görsel üretimi ve demo modu.
 //! Tüm ağ işleri ayrı iş parçacıklarında çalışır; sonuçlar kanal üzerinden arayüze gelir.
-use crate::model::{Attachment, Effort, Message, Provider, Role, Source, Speed};
+use crate::model::{resolve_data_url, Attachment, Effort, Message, Provider, Role, Source, Speed};
 use crate::models::{real_model_id, thinks, ApiModel};
 use crate::mock::MockReply;
 use serde_json::{json, Value};
@@ -135,7 +135,9 @@ fn user_content(content: &str, atts: &[Attachment]) -> Value {
     }
     let mut parts = vec![json!({"type":"text","text": if text.is_empty() { "Bu görseli incele.".to_string() } else { text }})];
     for a in images {
-        parts.push(json!({"type":"image_url","image_url":{"url": a.data_url.clone().unwrap()}}));
+        if let Some(url) = a.data_url.as_deref().and_then(resolve_data_url) {
+            parts.push(json!({"type":"image_url","image_url":{"url": url}}));
+        }
     }
     json!(parts)
 }

@@ -5,10 +5,13 @@ use crate::highlight::code_job;
 use crate::model::*;
 use crate::theme::*;
 use crate::ui::*;
+use egui::text::LayoutJob;
 use egui::*;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
+use std::sync::Arc;
 
 fn runner(f: &CodeFile) -> Option<(&'static str, Vec<&'static str>)> {
     let ext = f.path.rsplit('.').next().unwrap_or("").to_lowercase();
@@ -106,17 +109,23 @@ impl App {
                 }
             }
         }
-        let (files, streaming, msg_id) = match &self.panel {
-            Some((mid, _)) => {
-                let m = self.active_conv().and_then(|c| c.messages.iter().find(|m| &m.id == mid));
-                match m {
-                    Some(m) => (extract_code_blocks(&m.content), m.status == Status::Streaming && has_open_fence(&m.content), Some(mid.clone())),
-                    None => (vec![], false, None),
-                }
+        // Ayrıştırma sonucu mesaj önbelleğinden gelir; her karede kod bloklarını yeniden çıkarmayız.
+        let mut streaming = false;
+        let mut msg_id: Option<String> = None;
+        let mut parsed: Option<std::rc::Rc<crate::markdown::Parsed>> = None;
+        if let Some((mid, _)) = &self.panel {
+            let m = self.active.as_ref().and_then(|id| self.convs.iter().find(|c| &c.id == id)).and_then(|c| c.messages.iter().find(|m| &m.id == mid));
+            if let Some(m) = m {
+                let st = m.status == Status::Streaming;
+                let pr = self.md.get(&m.id, &m.content, st);
+                streaming = st && pr.open_fence();
+                msg_id = Some(mid.clone());
+                parsed = Some(pr);
             }
-            None => (vec![], false, None),
-        };
+        }
+        let files: &[CodeFile] = parsed.as_ref().map(|p| p.files()).unwrap_or(&[]);
         let idx = self.panel.as_ref().map(|p| p.1.min(files.len().saturating_sub(1))).unwrap_or(0);
+        let dark = self.applied_dark.unwrap_or(false);
         let mut close = false;
         let mut set_file: Option<usize> = None;
         let mut want_run: Option<CodeFile> = None;
@@ -269,8 +278,21 @@ impl App {
                 let sa = if wrap { ScrollArea::vertical() } else { ScrollArea::both() };
                 sa.id_salt(("panel_code", idx)).auto_shrink([false, false]).stick_to_bottom(streaming).show(&mut child, |ui| {
                     Frame::new().inner_margin(Margin::same(16)).show(ui, |ui| {
-                        let job = code_job(&f.code, &f.lang, &p, 13.0, if wrap { Some(ui.available_width()) } else { None });
-                        ui.add(Label::new(job).selectable(true).wrap_mode(if wrap { TextWrapMode::Wrap } else { TextWrapMode::Extend }));
+                        let width = if wrap { Some(ui.available_width()) } else { None };
+                        // Renklendirilmiş metin görevi yalnızca kod/dil/tema/genişlik değişince yeniden üretilir
+                        let mut hs = std::collections::hash_map::DefaultHasher::new();
+                        (&f.code, &f.lang, dark, width.map(|w| w.round() as i32)).hash(&mut hs);
+                        let key = hs.finish();
+                        let cached = self.code_job.as_ref().filter(|(k, _)| *k == key).map(|(_, j)| j.clone());
+                        let job = match cached {
+                            Some(j) => j,
+                            None => {
+                                let j = Arc::new(code_job(&f.code, &f.lang, &p, 13.0, width));
+                                self.code_job = Some((key, j.clone()));
+                                j
+                            }
+                        };
+                        ui.add(Label::new(LayoutJob::clone(&job)).selectable(true).wrap_mode(if wrap { TextWrapMode::Wrap } else { TextWrapMode::Extend }));
                     });
                 });
                 if show_run {

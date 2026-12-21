@@ -27,8 +27,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.dirty_chats = true;
         self.persist(0.0, true);
+        self.saver.flush();
     }
 }
 
@@ -45,6 +45,11 @@ impl App {
         if (self.applied_zoom - zoom).abs() > f32::EPSILON {
             ctx.set_zoom_factor(zoom);
             self.applied_zoom = zoom;
+        }
+
+        if std::mem::take(&mut self.forget_images) {
+            view_chat::forget_shown_images(ctx);
+            self.md.clear();
         }
 
         self.handle_events(ctx);
@@ -77,7 +82,11 @@ impl App {
             Some(c) => format!("{} · Sentez", c.title),
             None => "Sentez — Yapay zeka sohbeti".to_string(),
         };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        // Başlık komutu her çağrıda yeniden çizim ister; yalnızca değişince gönder, yoksa boştayken bile sürekli çizilir.
+        if self.last_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
 
         self.draw_sidebar(ctx);
         self.draw_code_panel(ctx);
@@ -87,6 +96,11 @@ impl App {
 
         let now = ctx.input(|i| i.time);
         self.persist(now, false);
+        self.md.sweep();
+        // Kaydedilmemiş değişiklik kaldıysa (kayıt sıklığı sınırı yüzünden), bir sonraki kayıt anında kare iste
+        if self.has_unsaved() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(1600));
+        }
         if self.copied.is_some() || self.notice.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }

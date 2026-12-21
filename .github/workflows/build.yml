@@ -3,6 +3,7 @@ name: Build Sentez (Rust + egui)
 on:
   push:
     branches: [ main ]
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -48,6 +49,10 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('sentez-rs/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
+
+      - name: Test
+        working-directory: sentez-rs
+        run: cargo test --locked
 
       - name: Build release binary
         working-directory: sentez-rs
