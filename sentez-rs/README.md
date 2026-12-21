@@ -6,6 +6,8 @@
 - Lucide ikonları SVG olarak gömülüdür ve `resvg` ile (yine saf Rust) çizilir; yazı tipi Inter'dir.
 - Tek bir yerel çalıştırılabilir dosya üretir (Windows / macOS / Linux).
 
+> 📐 Mimari ayrıntıları için [Sistem Tasarımı](../docs/SYSTEM_DESIGN.md) dokümanına bakın (iş parçacığı modeli, SSE akışı, kalıcılık, performans, kararlar).
+
 ## Çalıştırma
 
 ```bash
