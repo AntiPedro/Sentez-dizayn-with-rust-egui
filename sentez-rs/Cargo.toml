@@ -1,0 +1,26 @@
+[package]
+name = "sentez"
+version = "0.1.0"
+edition = "2021"
+description = "Sentez: saf Rust + egui ile yazılmış yapay zeka sohbet arayüzü (HTML / WebView yok)"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "accesskit"] }
+egui = "0.31"
+egui_extras = { version = "0.31", features = ["svg", "image", "http"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+base64 = "0.22"
+dirs = "5"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rand = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

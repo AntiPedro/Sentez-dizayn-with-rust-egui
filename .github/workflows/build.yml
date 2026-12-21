@@ -1,0 +1,67 @@
+name: Build Sentez (Rust + egui)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: sentez-windows
+            bin: sentez.exe
+          - os: ubuntu-latest
+            artifact: sentez-linux
+            bin: sentez
+          - os: macos-latest
+            artifact: sentez-macos
+            bin: sentez
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev pkg-config libssl-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sentez-rs/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('sentez-rs/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build release binary
+        working-directory: sentez-rs
+        run: cargo build --release --locked
+
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p artifact
+          cp "sentez-rs/target/release/${{ matrix.bin }}" "artifact/${{ matrix.bin }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: artifact/*
+          retention-days: 14
