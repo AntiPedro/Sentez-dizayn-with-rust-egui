@@ -1,12 +1,14 @@
 //! Uygulama durumu ve sohbet mantığı (gönder, durdur, yeniden üret, dallar, kalıcılık).
 use crate::api::{self, ChatReq, Ev, Kind};
 use crate::codeblocks::extract_code_blocks;
+use crate::markdown::MdCache;
+use egui::text::LayoutJob;
 use crate::mock;
 use crate::model::*;
 use crate::models::{self, ApiModel};
 use crate::theme::{self, Pal};
 use base64::Engine;
-use egui::{Context, Pos2, Rect};
+use egui::{Context, Rect};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -29,6 +31,7 @@ pub enum SettingsTab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum ModelStatus {
     Loading,
     Ok,
@@ -82,7 +85,6 @@ pub struct App {
     pub plus_menu: bool,
     pub model_menu: bool,
     pub model_sub: Option<Sub>,
-    pub flyout_rect: Option<Rect>,
     pub export_menu: bool,
     pub conv_menu: Option<(String, Rect)>,
     pub renaming: Option<(String, String)>,
@@ -103,7 +105,6 @@ pub struct App {
     pub confirm_delete_all: bool,
     pub edit: Option<(String, String)>,
     pub jump_bottom: bool,
-    pub show_jump: bool,
 
     // kod paneli
     pub panel: Option<(String, usize)>,
@@ -114,12 +115,28 @@ pub struct App {
     pub copied: Option<(String, f64)>,
 
     // kalıcılık
-    pub dirty_chats: bool,
+    pub dirty_ids: HashSet<String>,
+    pub deleted_ids: HashSet<String>,
+    pub saver: Saver,
     pub last_save: f64,
-    pub saved_settings: String,
-    pub saved_meta: String,
+    pub saved_settings: Settings,
+    pub saved_meta: Meta,
     pub applied_dark: Option<bool>,
     pub applied_zoom: f32,
+
+    // performans önbellekleri
+    pub last_title: String,
+    pub md: MdCache,
+    /// mesaj kimliği -> (yerleşim anahtarı, ölçülen yükseklik); ekran dışı mesajlar çizilmeden atlanır
+    pub heights: HashMap<String, (u64, f32)>,
+    pub heights_conv: Option<String>,
+    pub last_scroll_y: f32,
+    /// Mesaj listesinin son ölçülen toplam yüksekliği (kaydırma çubuğu tutarlılığı testi için)
+    pub content_h: f32,
+    /// Son karede çizilmeden atlanan mesaj sayısı
+    pub culled: usize,
+    pub forget_images: bool,
+    pub code_job: Option<(u64, Arc<LayoutJob>)>,
 }
 
 impl App {
@@ -132,7 +149,10 @@ impl App {
         theme::setup_fonts(ctx);
         let settings: Settings = load("settings.json");
         let meta: Meta = load("meta.json");
-        let mut convs: Vec<Conversation> = load("chats.json");
+        let mut convs: Vec<Conversation> = load_chats();
+        if !cfg!(test) {
+            gc_blobs(&convs);
+        }
         // Yarım kalmış akışlar durdurulmuş sayılır
         for c in &mut convs {
             for m in &mut c.messages {
@@ -166,7 +186,6 @@ impl App {
             plus_menu: false,
             model_menu: false,
             model_sub: None,
-            flyout_rect: None,
             export_menu: false,
             conv_menu: None,
             renaming: None,
@@ -187,22 +206,32 @@ impl App {
             confirm_delete_all: false,
             edit: None,
             jump_bottom: false,
-            show_jump: false,
             panel: None,
             panel_dismissed: HashSet::new(),
             panel_tab_files: false,
             panel_wrap: false,
             run: RunState { running: false, output: String::new(), rx: None, code: None },
             copied: None,
-            dirty_chats: false,
+            dirty_ids: HashSet::new(),
+            deleted_ids: HashSet::new(),
+            saver: Saver::new(),
             last_save: 0.0,
-            saved_settings: String::new(),
-            saved_meta: String::new(),
+            saved_settings: Settings::default(),
+            saved_meta: Meta::default(),
             applied_dark: None,
             applied_zoom: 0.0,
+            last_title: String::new(),
+            md: MdCache::default(),
+            heights: HashMap::new(),
+            heights_conv: None,
+            last_scroll_y: 0.0,
+            content_h: 0.0,
+            culled: 0,
+            forget_images: false,
+            code_job: None,
         };
-        app.saved_settings = serde_json::to_string(&app.settings).unwrap_or_default();
-        app.saved_meta = serde_json::to_string(&app.meta).unwrap_or_default();
+        app.saved_settings = app.settings.clone();
+        app.saved_meta = app.meta.clone();
         app.refresh_models(ctx);
         app
     }
@@ -259,8 +288,13 @@ impl App {
     pub fn conv(&self, id: &str) -> Option<&Conversation> {
         self.convs.iter().find(|c| c.id == id)
     }
+    /// Değiştirilebilir erişim: sohbeti otomatik olarak "kaydedilecek" diye işaretler.
     pub fn conv_mut(&mut self, id: &str) -> Option<&mut Conversation> {
-        self.convs.iter_mut().find(|c| c.id == id)
+        let found = self.convs.iter_mut().find(|c| c.id == id);
+        if found.is_some() {
+            self.dirty_ids.insert(id.to_string());
+        }
+        found
     }
     pub fn active_conv(&self) -> Option<&Conversation> {
         self.active.as_ref().and_then(|id| self.conv(id))
@@ -292,6 +326,7 @@ impl App {
     /* ───────────── sohbet yönetimi ───────────── */
 
     pub fn new_chat(&mut self, folder: Option<String>) {
+        self.forget_images = true;
         self.active = None;
         self.pending_folder = folder;
         self.input.clear();
@@ -301,6 +336,7 @@ impl App {
     }
 
     pub fn select(&mut self, id: &str) {
+        self.forget_images = true;
         self.active = Some(id.to_string());
         self.pending_folder = None;
         self.edit = None;
@@ -327,22 +363,22 @@ impl App {
         self.convs.retain(|c| c.id != id);
         if self.active.as_deref() == Some(id) {
             self.active = None;
+            self.forget_images = true;
         }
-        self.dirty_chats = true;
+        self.dirty_ids.remove(id);
+        self.deleted_ids.insert(id.to_string());
     }
 
     pub fn toggle_pin(&mut self, id: &str) {
         if let Some(c) = self.conv_mut(id) {
             c.pinned = !c.pinned;
         }
-        self.dirty_chats = true;
     }
 
     pub fn move_to_folder(&mut self, id: &str, folder: Option<String>) {
         if let Some(c) = self.conv_mut(id) {
             c.folder_id = folder;
         }
-        self.dirty_chats = true;
     }
 
     pub fn rename_conv(&mut self, id: &str, title: &str) {
@@ -353,7 +389,6 @@ impl App {
         if let Some(c) = self.conv_mut(id) {
             c.title = t.chars().take(80).collect();
         }
-        self.dirty_chats = true;
     }
 
     pub fn add_folder(&mut self, name: &str) -> Option<String> {
@@ -371,22 +406,25 @@ impl App {
         for c in &mut self.convs {
             if c.folder_id.as_deref() == Some(id) {
                 c.folder_id = None;
+                self.dirty_ids.insert(c.id.clone());
             }
         }
         if self.pending_folder.as_deref() == Some(id) {
             self.pending_folder = None;
         }
-        self.dirty_chats = true;
     }
 
     pub fn delete_all(&mut self) {
         for (_, s) in self.streams.drain() {
             s.cancel.store(true, Ordering::Relaxed);
         }
-        self.convs.clear();
+        for c in self.convs.drain(..) {
+            self.deleted_ids.insert(c.id);
+        }
+        self.dirty_ids.clear();
         self.active = None;
         self.panel = None;
-        self.dirty_chats = true;
+        self.forget_images = true;
     }
 
     /* ───────────── gönder / üret ───────────── */
@@ -450,7 +488,6 @@ impl App {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.streams.insert(conv_id.to_string(), Stream { msg_id: msg_id.clone(), cancel: cancel.clone() });
-        self.dirty_chats = true;
 
         let key = self.settings.key();
         let web = self.meta.web_search && !is_image;
@@ -491,7 +528,6 @@ impl App {
                     }
                 }
             }
-            self.dirty_chats = true;
         }
     }
 
@@ -548,7 +584,6 @@ impl App {
         c.messages.extend(fork.variants[target].clone());
         fork.current = target;
         c.forks.insert(key.to_string(), fork);
-        self.dirty_chats = true;
     }
 
     pub fn edit_and_resend(&mut self, ctx: &Context, msg_id: &str, text: String) {
@@ -615,6 +650,8 @@ impl App {
                         Kind::Sources(s) => m.sources = s,
                         Kind::Searching(b) => m.searching = b,
                         Kind::Image(s) => {
+                            // base64 görseli RAM'de ve sohbet dosyasında tutma: diske al, referansı sakla
+                            let s = if s.starts_with("data:") { externalize_data_url(&s).unwrap_or(s) } else { s };
                             m.image = Some(s);
                             image = true;
                         }
@@ -635,7 +672,7 @@ impl App {
                 }
                 c.updated_at = c.updated_at.max(now_ms() - 1);
             }
-            self.dirty_chats = true;
+            self.dirty_ids.insert(ev.conv.clone());
             if finished {
                 self.streams.remove(&ev.conv);
                 self.record_usage(0, out_tokens, 1, image);
@@ -650,7 +687,7 @@ impl App {
 
     /// Kod dosyası: yazılmaya başlayınca paneli aç
     pub fn auto_open_panel(&mut self) {
-        let Some(c) = self.active_conv() else { return };
+        let Some(c) = self.active.as_ref().and_then(|id| self.convs.iter().find(|c| &c.id == id)) else { return };
         let Some(m) = c.messages.last() else { return };
         if m.role != Role::Assistant || m.status != Status::Streaming {
             return;
@@ -658,10 +695,10 @@ impl App {
         if self.panel_dismissed.contains(&m.id) || self.panel.as_ref().map(|p| p.0 == m.id).unwrap_or(false) {
             return;
         }
-        let files = extract_code_blocks(&m.content);
+        let parsed = self.md.get(&m.id, &m.content, true);
+        let files = parsed.files();
         if !files.is_empty() && files[0].code.len() > 20 {
-            let id = m.id.clone();
-            self.panel = Some((id, 0));
+            self.panel = Some((m.id.clone(), 0));
         }
     }
 
@@ -691,9 +728,10 @@ impl App {
             };
             let mut a = Attachment { id: uid(), name: name.clone(), mime: mime.into(), size: bytes.len() as u64, ..Default::default() };
             if mime.starts_with("image/") && mime != "image/svg+xml" && bytes.len() < 6_000_000 {
-                a.data_url = Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)));
+                // Görsel diske yazılır; bellekte yalnızca `blob:` referansı kalır
+                a.data_url = blob_put(&bytes, mime).or_else(|| Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes))));
             } else if mime == "text/plain" {
-                match String::from_utf8(bytes.clone()) {
+                match String::from_utf8(bytes) {
                     Ok(t) => {
                         let truncated = t.chars().count() > 200_000;
                         a.text = Some(t.chars().take(200_000).collect());
@@ -746,28 +784,32 @@ impl App {
 
     /* ───────────── kalıcılık ───────────── */
 
+    /// Kaydedilmemiş bir değişiklik var mı (kare zamanlayıcısı için).
+    pub fn has_unsaved(&self) -> bool {
+        !self.dirty_ids.is_empty() || !self.deleted_ids.is_empty() || self.settings != self.saved_settings || self.meta != self.saved_meta
+    }
+
+    /// Yalnızca değişen sohbetleri, arka plandaki yazıcıya gönderir.
     pub fn persist(&mut self, now: f64, force: bool) {
         if !force && now - self.last_save < 1.5 {
             return;
         }
         self.last_save = now;
-        if self.dirty_chats {
-            save("chats.json", &self.convs);
-            self.dirty_chats = false;
+        for id in self.deleted_ids.drain() {
+            self.saver.remove(conv_path(&id));
         }
-        let s = serde_json::to_string(&self.settings).unwrap_or_default();
-        if s != self.saved_settings {
-            save("settings.json", &self.settings);
-            self.saved_settings = s;
+        for id in self.dirty_ids.drain() {
+            if let Some(c) = self.convs.iter().find(|c| c.id == id) {
+                self.saver.save(conv_path(&id), c);
+            }
         }
-        let m = serde_json::to_string(&self.meta).unwrap_or_default();
-        if m != self.saved_meta {
-            save("meta.json", &self.meta);
-            self.saved_meta = m;
+        if self.settings != self.saved_settings {
+            self.saver.save(data_dir().join("settings.json"), &self.settings);
+            self.saved_settings = self.settings.clone();
         }
-    }
-
-    pub fn anchor_below(r: Rect) -> Pos2 {
-        Pos2::new(r.right(), r.bottom() + 6.0)
+        if self.meta != self.saved_meta {
+            self.saver.save(data_dir().join("meta.json"), &self.meta);
+            self.saved_meta = self.meta.clone();
+        }
     }
 }

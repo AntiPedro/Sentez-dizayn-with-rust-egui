@@ -11,7 +11,7 @@ pub struct CodeFile {
 
 pub enum Seg {
     Text(String),
-    Code { lang: String, code: String, open: bool },
+    Code { open: bool },
 }
 
 fn fence_lang(line: &str) -> Option<String> {
@@ -37,7 +37,7 @@ pub fn segments(text: &str) -> Vec<Seg> {
     let mut buf: Vec<&str> = vec![];
     let mut i = 0;
     while i < lines.len() {
-        if let Some(lang) = fence_lang(lines[i]) {
+        if fence_lang(lines[i]).is_some() {
             if !buf.is_empty() {
                 out.push(Seg::Text(buf.join("\n")));
                 buf.clear();
@@ -50,7 +50,7 @@ pub fn segments(text: &str) -> Vec<Seg> {
             }
             let open = i >= lines.len();
             i += 1;
-            out.push(Seg::Code { lang, code: code.join("\n"), open });
+            out.push(Seg::Code { open });
         } else {
             buf.push(lines[i]);
             i += 1;

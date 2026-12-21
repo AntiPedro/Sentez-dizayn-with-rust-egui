@@ -1,10 +1,12 @@
 //! Markdown → egui. Kod blokları sohbette dosya kartı olarak gösterilir (tıklayınca sağ panelde açılır).
-use crate::codeblocks::{lang_label, segments, CodeFile, Seg};
+use crate::codeblocks::{extract_code_blocks, has_open_fence, lang_label, segments, CodeFile, Seg};
 use crate::theme::*;
 use crate::ui::*;
 use egui::text::{LayoutJob, TextFormat};
 use egui::*;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Clone, Default)]
 struct Run {
@@ -275,8 +277,8 @@ fn draw_blocks(ui: &mut Ui, p: &Pal, bl: &[Block], size: f32, color: Color32) {
     }
 }
 
-/// Düz Markdown metni (kod bloğu olmayan parça).
-pub fn render_text(ui: &mut Ui, p: &Pal, text: &str, size: f32, caret: bool) {
+/// Metni ayrıştırır; akış sırasında son paragrafın sonuna yanıp sönen imleç ekler.
+fn parse_with_caret(text: &str, caret: bool) -> Vec<Block> {
     let mut bl = parse(text);
     if caret {
         let run = Run { text: "●".into(), caret: true, ..Default::default() };
@@ -288,7 +290,96 @@ pub fn render_text(ui: &mut Ui, p: &Pal, text: &str, size: f32, caret: bool) {
             _ => bl.push(Block::Para(vec![run])),
         }
     }
-    draw_blocks(ui, p, &bl, size, p.fg);
+    bl
+}
+
+enum PSeg {
+    Text(Vec<Block>),
+    Code { idx: usize, open: bool },
+}
+
+/// Bir mesajın ayrıştırılmış hâli: Markdown blokları + çıkarılmış kod dosyaları.
+pub struct Parsed {
+    segs: Vec<PSeg>,
+    files: Vec<CodeFile>,
+    open_fence: bool,
+}
+
+impl Parsed {
+    pub fn files(&self) -> &[CodeFile] {
+        &self.files
+    }
+    /// Kapanmamış ``` bloğu var mı (kod hâlâ yazılıyor mu).
+    pub fn open_fence(&self) -> bool {
+        self.open_fence
+    }
+}
+
+pub fn parse_message(content: &str, streaming: bool) -> Parsed {
+    let segs = segments(content);
+    let n = segs.len();
+    let mut out = Vec::with_capacity(n);
+    let mut code_i = 0usize;
+    for (si, s) in segs.iter().enumerate() {
+        match s {
+            Seg::Text(t) => {
+                if t.trim().is_empty() {
+                    continue;
+                }
+                out.push(PSeg::Text(parse_with_caret(t, streaming && si == n - 1)));
+            }
+            Seg::Code { open, .. } => {
+                out.push(PSeg::Code { idx: code_i, open: *open });
+                code_i += 1;
+            }
+        }
+    }
+    Parsed { segs: out, files: extract_code_blocks(content), open_fence: has_open_fence(content) }
+}
+
+struct Entry {
+    key: (usize, bool),
+    used: u64,
+    parsed: Rc<Parsed>,
+}
+
+/// Mesaj başına ayrıştırma önbelleği. Anahtar: (içerik uzunluğu, akış durumu);
+/// mesajlar yalnızca sonuna eklenerek büyüdüğü için bu yeterlidir. Her karenin sonunda
+/// `sweep` ile o karede kullanılmayan girdiler atılır, yani bellekte yalnızca görünen mesajlar kalır.
+#[derive(Default)]
+pub struct MdCache {
+    map: HashMap<String, Entry>,
+    frame: u64,
+}
+
+impl MdCache {
+    pub fn get(&mut self, id: &str, content: &str, streaming: bool) -> Rc<Parsed> {
+        let key = (content.len(), streaming);
+        if let Some(e) = self.map.get_mut(id) {
+            if e.key == key {
+                e.used = self.frame;
+                return e.parsed.clone();
+            }
+        }
+        let parsed = Rc::new(parse_message(content, streaming));
+        self.map.insert(id.to_string(), Entry { key, used: self.frame, parsed: parsed.clone() });
+        parsed
+    }
+
+    pub fn sweep(&mut self) {
+        let f = self.frame;
+        self.map.retain(|_, e| e.used == f);
+        self.frame += 1;
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len_for_test(&self) -> usize {
+        self.map.len()
+    }
 }
 
 fn file_card(ui: &mut Ui, p: &Pal, f: &CodeFile, writing: bool, active: bool) -> Response {
@@ -318,33 +409,58 @@ fn file_card(ui: &mut Ui, p: &Pal, f: &CodeFile, writing: bool, active: bool) ->
 }
 
 /// Asistan mesajının gövdesi. Tıklanan kod dosyasının sırasını döndürür.
-pub fn render_message(ui: &mut Ui, p: &Pal, content: &str, streaming: bool, files: &[CodeFile], active_file: Option<usize>) -> Option<usize> {
-    let segs = segments(content);
+pub fn render_message(ui: &mut Ui, p: &Pal, parsed: &Parsed, streaming: bool, active_file: Option<usize>) -> Option<usize> {
     let mut clicked = None;
-    let mut code_i = 0usize;
-    let n = segs.len();
-    for (si, s) in segs.iter().enumerate() {
+    for s in &parsed.segs {
         match s {
-            Seg::Text(t) => {
-                if t.trim().is_empty() {
-                    continue;
-                }
-                render_text(ui, p, t, 15.0, streaming && si == n - 1);
-            }
-            Seg::Code { open, code, lang } => {
-                let idx = code_i;
-                code_i += 1;
+            PSeg::Text(bl) => draw_blocks(ui, p, bl, 15.0, p.fg),
+            PSeg::Code { idx, open } => {
                 ui.add_space(12.0);
-                if let Some(f) = files.get(idx) {
-                    if file_card(ui, p, f, *open, active_file == Some(idx)).clicked() {
-                        clicked = Some(idx);
+                if let Some(f) = parsed.files.get(*idx) {
+                    // "yazılıyor" göstergesi yalnızca gerçekten akış sürerken; durdurulmuş mesajda sonsuz döndürme yok
+                    if file_card(ui, p, f, *open && streaming, active_file == Some(*idx)).clicked() {
+                        clicked = Some(*idx);
                     }
-                } else {
-                    let _ = (code, lang);
                 }
                 ui.add_space(12.0);
             }
         }
     }
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_splits_text_and_code() {
+        let p = parse_message("Merhaba\n\n```python\nprint(1)\n```\n\nSon", false);
+        assert_eq!(p.files().len(), 1);
+        assert_eq!(p.segs.len(), 3);
+        assert!(!p.open_fence());
+    }
+
+    #[test]
+    fn open_fence_detected_while_streaming() {
+        let p = parse_message("```rust\nfn main() {", true);
+        assert!(p.open_fence());
+        assert_eq!(p.files().len(), 1);
+    }
+
+    #[test]
+    fn cache_reuses_and_sweeps() {
+        let mut c = MdCache::default();
+        let a = c.get("m1", "merhaba **dünya**", false);
+        let b = c.get("m1", "merhaba **dünya**", false);
+        assert!(Rc::ptr_eq(&a, &b), "aynı içerik yeniden ayrıştırılmamalı");
+        let d = c.get("m1", "merhaba **dünya**!", false);
+        assert!(!Rc::ptr_eq(&a, &d), "içerik değişince yenilenmeli");
+        c.get("m2", "x", false);
+        c.sweep();
+        assert_eq!(c.len_for_test(), 2);
+        c.get("m2", "x", false);
+        c.sweep();
+        assert_eq!(c.len_for_test(), 1, "kullanılmayan girdi atılmalı");
+    }
 }
